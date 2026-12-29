@@ -120,11 +120,25 @@ type userData struct {
 	kids []Child
 }
 
-// Child is a student the account may see.
+const (
+	elemStudent = "STUDENT"
+	elemTeacher = "TEACHER"
+)
+
+// Child is a student (or teacher for teacher accounts) the account may see.
 type Child struct {
 	ID        int    `json:"id"`
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name,omitempty"`
+	elemType  string
+}
+
+func (c Child) targetType() string {
+	if c.elemType != "" {
+		return c.elemType
+	}
+
+	return elemStudent
 }
 
 func (c *Client) CheckLogin(ctx context.Context) error {
@@ -155,11 +169,14 @@ func (c *Client) userData(ctx context.Context) (*userData, error) {
 
 	u := r.UserData
 	for _, k := range u.Children {
-		u.kids = append(u.kids, Child{k.ID, k.FirstName, k.LastName})
+		u.kids = append(u.kids, Child{ID: k.ID, FirstName: k.FirstName, LastName: k.LastName, elemType: elemStudent})
 	}
-	// Student accounts have no children; the student is their own subject.
-	if len(u.kids) == 0 && strings.EqualFold(u.ElemType, "STUDENT") && u.ElemID != 0 {
-		u.kids = []Child{{ID: u.ElemID, FirstName: u.DisplayName}}
+	// Student and teacher accounts have no children; the user is their own subject.
+	if len(u.kids) == 0 && u.ElemID != 0 {
+		switch typ := strings.ToUpper(u.ElemType); typ {
+		case elemStudent, elemTeacher:
+			u.kids = []Child{{ID: u.ElemID, FirstName: u.DisplayName, LastName: "", elemType: typ}}
+		}
 	}
 
 	if len(u.kids) == 0 {
