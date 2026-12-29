@@ -15,7 +15,12 @@ import (
 // ErrNoMasterData means WebUntis answered without the lookup tables needed to name subjects, rooms and teachers.
 var ErrNoMasterData = errors.New("WebUntis sent no master data")
 
-const day = "2006-01-02"
+var errTeacherNoSingleClass = errors.New("teacher accounts have no single class, pass class_name")
+
+const (
+	day            = "2006-01-02"
+	schoolWeekSpan = 4
+)
 
 // ParseDate reads YYYY-MM-DD; empty means today.
 func ParseDate(s string) (time.Time, error) {
@@ -168,7 +173,7 @@ func (c *Client) timetable(ctx context.Context, id int, typ string, start, end t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Untis only resends master data when it changed since ts.
-	if len(r.MasterData.Subjects) > 0 {
+	if len(r.MasterData.Subjects) > 0 || len(r.MasterData.Klassen) > 0 {
 		c.master, c.masterTS = &r.MasterData, r.MasterData.TimeStamp
 	}
 
@@ -186,7 +191,7 @@ func (c *Client) masterData(ctx context.Context, kid Child) (*masterData, error)
 
 	today, _ := ParseDate("")
 
-	_, md, err := c.timetable(ctx, kid.ID, "STUDENT", today, today)
+	_, md, err := c.timetable(ctx, kid.ID, kid.targetType(), today, today)
 	if err == nil && md == nil {
 		err = ErrNoMasterData
 	}
@@ -255,7 +260,13 @@ func lessons(ps []rawPeriod, md *masterData) []Lesson {
 					lesson.OriginalRoom = find(md.Rooms, e.OrgID).Name
 				}
 			case "CLASS":
-				lesson.Class = find(md.Klassen, e.ID).Name
+				if name := find(md.Klassen, e.ID).Name; name != "" {
+					if lesson.Class == "" {
+						lesson.Class = name
+					} else {
+						lesson.Class += ", " + name
+					}
+				}
 			}
 		}
 
@@ -281,7 +292,7 @@ func (c *Client) Timetable(ctx context.Context, child string, start, end time.Ti
 		return nil, err
 	}
 
-	ps, md, err := c.timetable(ctx, kid.ID, "STUDENT", start, end)
+	ps, md, err := c.timetable(ctx, kid.ID, kid.targetType(), start, end)
 
 	return lessons(ps, md), err
 }
@@ -293,15 +304,15 @@ func (c *Client) studentClass(ctx context.Context, kid Child) (element, error) {
 		d = d.AddDate(0, 0, 1)
 	}
 
-	ps, md, err := c.timetable(ctx, kid.ID, "STUDENT", d, d.AddDate(0, 0, 4))
+	ps, master, err := c.timetable(ctx, kid.ID, kid.targetType(), d, d.AddDate(0, 0, schoolWeekSpan))
 	if err != nil {
 		return element{}, err
 	}
 
 	for _, p := range ps {
 		for _, e := range p.Elements {
-			if e.Type == "CLASS" && md != nil {
-				if k := find(md.Klassen, e.ID); k.ID != 0 {
+			if e.Type == "CLASS" && master != nil {
+				if k := find(master.Klassen, e.ID); k.ID != 0 {
 					return k, nil
 				}
 			}
@@ -320,6 +331,10 @@ func (c *Client) ClassTimetable(ctx context.Context, child, name string, start, 
 
 	var k element
 	if name = strings.TrimSpace(name); name == "" {
+		if kid.targetType() == elemTeacher {
+			return Timetable{}, errTeacherNoSingleClass
+		}
+
 		k, err = c.studentClass(ctx, kid)
 	} else {
 		k, err = c.class(ctx, kid, name)
@@ -436,7 +451,7 @@ func (c *Client) Homework(ctx context.Context, child string, days int) (Homework
 	}
 
 	if err := c.rpc(ctx, "getHomeWork2017", map[string]any{
-		"id": kid.ID, "type": "STUDENT", "startDate": ymdInt(start), "endDate": ymdInt(start.AddDate(0, 0, days)),
+		"id": kid.ID, "type": kid.targetType(), "startDate": ymdInt(start), "endDate": ymdInt(start.AddDate(0, 0, days)),
 	}, &r); err != nil {
 		return HomeworkList{}, err
 	}
@@ -516,7 +531,7 @@ func (c *Client) Exams(ctx context.Context, child string, days int) (Exams, erro
 	}
 
 	if err := c.rpc(ctx, "getExams2017", map[string]any{
-		"id": kid.ID, "type": "STUDENT", "startDate": ymdInt(start), "endDate": ymdInt(start.AddDate(0, 0, days)),
+		"id": kid.ID, "type": kid.targetType(), "startDate": ymdInt(start), "endDate": ymdInt(start.AddDate(0, 0, days)),
 	}, &r); err != nil {
 		return Exams{}, err
 	}
@@ -736,9 +751,12 @@ func (c *Client) SchoolInfo(ctx context.Context, child string) (SchoolInfo, erro
 		School: cmp.Or(u.SchoolName, c.cfg.School), SchoolYear: sy.Name, Student: kid.FirstName,
 		Periods: []Period{}, Holidays: []Holiday{}, Class: "", LastImport: "",
 	}
-	// Class is a nicety; holidays have no lessons to read it from.
-	if k, err := c.studentClass(ctx, kid); err == nil {
-		info.Class = k.Name
+	// Class is a nicety; holidays have no lessons to read it from, and teachers teach multiple classes.
+	if kid.targetType() != elemTeacher {
+		k, err := c.studentClass(ctx, kid)
+		if err == nil {
+			info.Class = k.Name
+		}
 	}
 
 	if md.TimeStamp > 0 {

@@ -92,3 +92,68 @@ func TestClassTimetable(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }
+
+func TestTeacherAccount(t *testing.T) {
+	t.Parallel()
+
+	var seenType string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, httpReq *http.Request) {
+		var req struct {
+			Method string           `json:"method"`
+			Params []map[string]any `json:"params"`
+		}
+
+		err := json.NewDecoder(httpReq.Body).Decode(&req)
+		if err != nil {
+			t.Errorf("decode request: %v", err)
+
+			return
+		}
+
+		switch req.Method {
+		case "getUserData2017":
+			_, err = writer.Write([]byte(`{"jsonrpc":"2.0","result":{"userData":{"elemType":"TEACHER","elemId":42,"displayName":"Fr. Mueller","schoolName":"EBZ"}}}`))
+			if err != nil {
+				t.Errorf("write userData: %v", err)
+			}
+		case "getTimetable2017":
+			if typ, ok := req.Params[0]["type"].(string); ok {
+				seenType = typ
+			}
+
+			_, err = writer.Write([]byte(`{"jsonrpc":"2.0","result":{"masterData":{"timeStamp":1,"subjects":[{"id":1,"name":"D","longName":"Deutsch"}],
+				"teachers":[{"id":42,"name":"MUE"}],"rooms":[{"id":1,"name":"R201"}],"klassen":[{"id":5,"name":"10a"},{"id":6,"name":"10b"}]},
+				"timetable":{"periods":[
+				{"startDateTime":"2026-10-07T08:00Z","endDateTime":"2026-10-07T08:45Z","is":["STANDARD"],
+				 "elements":[{"type":"SUBJECT","id":1},{"type":"TEACHER","id":42},{"type":"ROOM","id":1},{"type":"CLASS","id":5},{"type":"CLASS","id":6}]}]}}}`))
+			if err != nil {
+				t.Errorf("write timetable: %v", err)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := untis.Config{
+		Server:  srv.URL,
+		School:  "s",
+		User:    "u",
+		Secret:  strings.Repeat("GEZDGNBVGY3TQOJQ", 2),
+		Student: "",
+	}
+	client := untis.New(cfg)
+
+	var out, errOut bytes.Buffer
+
+	if code := run(context.Background(), newServer(client), func() error { return nil }, []string{"timetable", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+
+	if seenType != "TEACHER" {
+		t.Fatalf("expected getTimetable2017 type TEACHER, got %q", seenType)
+	}
+
+	if !strings.Contains(out.String(), `"class": "10a, 10b"`) {
+		t.Fatalf("expected joined classes in output:\n%s", out.String())
+	}
+}
